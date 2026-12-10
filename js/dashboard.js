@@ -17,6 +17,13 @@ const Dashboard = {
     auditRunning: false,
 
     init() {
+        // The page is redrawn often; put the shared-list bar back after every redraw.
+        const draw = this.render.bind(this);
+        this.render = (...args) => {
+            const out = draw(...args);
+            if (typeof Pipeline !== "undefined") Pipeline.renderBar();
+            return out;
+        };
         Queue.init();
         this.render();
     },
@@ -91,7 +98,7 @@ const Dashboard = {
                     }
 
                     <button class="removeQueueItem" data-id="${item.id}">
-                        Remove
+                        Hide from queue
                     </button>
                 </div>
             </div>
@@ -448,7 +455,7 @@ const Dashboard = {
             .querySelectorAll(".approveQueueItem")
             .forEach(button => {
                 button.addEventListener("click", () => {
-                    Queue.approve(Number(button.dataset.id));
+                    Queue.approve(button.dataset.id);
                     this.render();
                 });
             });
@@ -457,7 +464,7 @@ const Dashboard = {
             .querySelectorAll(".rejectQueueItem")
             .forEach(button => {
                 button.addEventListener("click", () => {
-                    Queue.reject(Number(button.dataset.id));
+                    Queue.reject(button.dataset.id);
                     this.render();
                 });
             });
@@ -466,7 +473,7 @@ const Dashboard = {
             .querySelectorAll(".addQueueProduct")
             .forEach(button => {
                 button.addEventListener("click", async () => {
-                    const id = Number(button.dataset.id);
+                    const id = button.dataset.id;
                     const item = Queue.find(id);
 
                     if (!item) {
@@ -540,7 +547,7 @@ const Dashboard = {
             .querySelectorAll(".removeQueueItem")
             .forEach(button => {
                 button.addEventListener("click", () => {
-                    Queue.remove(Number(button.dataset.id));
+                    Queue.remove(button.dataset.id);
                     this.render();
                 });
             });
