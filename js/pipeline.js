@@ -53,9 +53,11 @@ const Pipeline = {
             bar = document.createElement("div");
             bar.id = "pipelineBar";
             bar.className = "result-box";
-            const app = document.getElementById("app");
-            app.insertBefore(bar, app.children[1] || null);
         }
+        // Always first on the page, above the dashboard.
+        const app = document.getElementById("app");
+        if (app.firstElementChild !== bar) app.insertBefore(bar, app.firstChild);
+        bar.style.cssText = "max-width:1100px;margin:16px auto;padding:14px 18px;border-radius:12px;background:#1f2a3c;color:#e8edf5";
         if (this.key() && this.connected) {
             bar.innerHTML = `<strong>Shared product list: connected</strong> · the queue is shared with PLLCA. <button id="pipelineForget" type="button">Disconnect this browser</button>`;
             document.getElementById("pipelineForget").onclick = () => { this.setKey(""); this.connected = false; this.renderBar(); };
