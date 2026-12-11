@@ -170,6 +170,7 @@ const Queue = {
             contentReport: report.contentReport || null,
             socialPost: report.socialPost || null,
             pricingReport: report.pricingReport || null,
+            catalog: report.catalog || null,
             status: "Pending Merchandise Director Review",
             approved: false,
             addedToProducts: false,
