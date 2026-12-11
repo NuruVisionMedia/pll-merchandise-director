@@ -294,13 +294,14 @@ const Catalog = {
         if (!details || details.loading || details.error) {
             try { details = await this.loadDetails(source, id); } catch (e) { details = null; }
         }
-        const exact = source === "printify" && details && details.printShops
-            ? details.printShops.map(sh => this.state.costs[`${r.id}:${sh.id}`]).find(c => c && c.max)
+        const shopWithCost = source === "printify" && details && details.printShops
+            ? details.printShops.find(sh => { const c = this.state.costs[`${r.id}:${sh.id}`]; return c && c.max; })
             : null;
+        const exact = shopWithCost ? { ...this.state.costs[`${r.id}:${shopWithCost.id}`], shopId: shopWithCost.id, shopName: shopWithCost.name } : null;
         const catalog = {
             source, id: r.id, name: r.name, brand: r.brand, model: r.model, image: r.image,
             cost: (exact && exact.max) || (details && details.cost) || null,
-            costRange: exact ? { min: exact.min, max: exact.max, bySize: exact.bySize } : undefined,
+            costRange: exact ? { min: exact.min, max: exact.max, bySize: exact.bySize, shopId: exact.shopId, shopName: exact.shopName } : undefined,
             colors: details ? (details.colors || [...new Set((details.printShops || []).flatMap(s => s.colors))]) : (r.colors || []),
             printShops: details && details.printShops ? details.printShops.map(s => ({ id: s.id, name: s.name, location: s.location })) : undefined
         };

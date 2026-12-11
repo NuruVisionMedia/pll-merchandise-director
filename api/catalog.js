@@ -555,6 +555,7 @@ async function actions(req, res) {
     }
     try {
         if (body.action === "describe") return res.status(200).json({ success: true, ...(await describe(body)) });
+        if (body.action === "evaluate") return res.status(200).json({ success: true, ...(await evaluate(body)) });
         if (body.action === "rank") return res.status(200).json({ success: true, ...(await rank(body)) });
         if (body.action === "cost") {
             const token = (process.env.PRINTIFY_TOKEN || "").trim();
@@ -566,4 +567,144 @@ async function actions(req, res) {
         console.error("catalog action", body.action, e.message);
         return res.status(502).json({ success: false, message: e.message });
     }
+}
+
+
+/* ---------- evaluate (Phase 3) ----------
+   Claude Haiku judges brand fit, demand and quality and suggests a market price range (about 0.3 cents).
+   Cost, shipping, fees, margin and the overall score are worked out here with plain math, not by the AI. */
+
+const PLL_BRIEF = `Prime Level Living (PLL) is a performance lifestyle brand and resource center for people training smarter, fueling better and staying focused.
+Principle: "Build strength wherever life takes you." Look: black and gold, a gold geometric PLL monogram, Coach Marcus as the brand coach.
+Pillars: TRAIN (workout gear, apparel, recovery), FUEL (nutrition, hydration, kitchen and meal-prep), FOCUS (mindset, sleep, journaling, calm clean spaces).
+Apparel lines: h.i. (Human Intelligence) - short, clever tees, hoodies, caps and mugs; M.A.D. - premium minimalist activewear.
+Business: just starting, $0 budget, so it prefers print-on-demand, dropship or affiliate products with no inventory to buy. It favors proven best-sellers that can be tied to a pillar.`;
+
+async function printifyShipping(blueprintId, providerId) {
+    const token = (process.env.PRINTIFY_TOKEN || "").trim();
+    if (!token || !blueprintId || !providerId) return null;
+    try {
+        const d = await cached(`printify:ship:${blueprintId}:${providerId}`, DAY, () =>
+            getJson(`https://api.printify.com/v1/catalog/blueprints/${blueprintId}/print_providers/${providerId}/shipping.json`, token));
+        const us = (d.profiles || []).filter(p => (p.countries || []).includes("US"));
+        const costs = us.map(p => Number(p.first_item && p.first_item.cost)).filter(Number.isFinite);
+        return costs.length ? Math.max(...costs) / 100 : null;
+    } catch (e) { return null; }
+}
+
+function profitScore(margin) {
+    if (margin === null || !Number.isFinite(margin)) return null;
+    if (margin >= 50) return 100;
+    if (margin <= 5) return 5;
+    return Math.round(5 + (margin - 5) * (95 / 45));
+}
+
+async function evaluate(body) {
+    const p = body.product || {};
+    const cat = p.catalog || {};
+    const title = String(p.title || cat.name || "").slice(0, 200);
+    if (!title) throw new Error("No product to evaluate.");
+    const targetMargin = Math.min(Math.max(Number(body.targetMargin) || 50, 5), 90);
+
+    // Cost: exact Printify cost when known, else the catalog base cost, else what the queue already has.
+    let costRange = cat.costRange || null;
+    let costNote = "";
+    // Printify product with no exact cost yet: read it now (hidden, unpublished draft; free), preferring a US print shop.
+    if (!costRange && cat.source === "printify" && cat.id && (process.env.PRINTIFY_TOKEN || "").trim()) {
+        const shops = cat.printShops || [];
+        const shop = shops.find(s => /\bUS\b|United States/.test(s.location || "")) || shops[0];
+        try {
+            let shopId = shop && shop.id, shopName = shop && shop.name;
+            if (!shopId) {
+                const prov = await getJson(`https://api.printify.com/v1/catalog/blueprints/${cat.id}/print_providers.json`, process.env.PRINTIFY_TOKEN.trim());
+                const first = (Array.isArray(prov) ? prov : prov.data || [])[0];
+                shopId = first && first.id; shopName = first && first.title;
+            }
+            if (shopId) {
+                const c = await exactCost({ blueprintId: cat.id, providerId: shopId }, process.env.PRINTIFY_TOKEN.trim());
+                if (c.max) { costRange = { min: c.min, max: c.max, bySize: c.bySize, shopId, shopName }; costNote = `Exact cost read from ${shopName}.`; }
+            }
+        } catch (e) { costNote = "Could not read the exact Printify cost: " + e.message; }
+    }
+    const num = v => { const n = Number(String(v ?? "").replace(/[^0-9.\-]/g, "")); return Number.isFinite(n) && n > 0 ? n : null; };
+    const cost = num(costRange && costRange.max) ?? num(cat.cost) ?? num(p.averageCost);
+    const costKind = costRange ? "exact Printify cost (highest size)" : cat.cost ? "catalog base cost" : cost ? "cost entered earlier" : "unknown";
+    let shipping = null, shippingKind = "not known";
+    if (cat.source === "printify") {
+        shipping = await printifyShipping(cat.id, (costRange && costRange.shopId) || (cat.printShops && cat.printShops[0] && cat.printShops[0].id));
+        if (shipping !== null) shippingKind = "Printify US shipping, first item";
+    }
+
+    const ai = await claude([{ type: "text", text: `${PLL_BRIEF}
+
+Evaluate this product for the PLL store. Be honest and specific; a low score is fine.
+Product: ${title}
+Brand/model: ${[cat.brand, cat.model].filter(Boolean).join(" ") || "unknown"}
+Source: ${cat.source || p.supplier || "unknown"} (print-on-demand if Printify or Printful)
+Colors: ${(cat.colors || []).slice(0, 25).join(", ") || "unknown"}
+Our cost: ${cost ? "$" + cost.toFixed(2) : "unknown"}
+
+Answer with JSON only:
+{"pillar":"TRAIN|FUEL|FOCUS",
+ "brandFit":0-100, "brandFitWhy":"one short sentence",
+ "demand":0-100, "demandWhy":"one short sentence on how well this kind of product sells online",
+ "quality":0-100, "qualityWhy":"one short sentence on the blank or supplier",
+ "marketLow":number, "marketHigh":number, (the typical US retail price range in dollars for a similar branded product)
+ "pros":["2 or 3 short points"], "risks":["2 or 3 short points"],
+ "designIdea":"one short idea for a PLL, h.i. or M.A.D. design on it, or empty if not apparel/printable",
+ "summary":"one sentence verdict for the owner"}` }], 700);
+
+    const clamp = v => Math.min(Math.max(Math.round(Number(v) || 0), 0), 100);
+    const marketLow = num(ai.marketLow), marketHigh = num(ai.marketHigh);
+    const marketMid = marketLow && marketHigh ? (marketLow + marketHigh) / 2 : (marketLow || marketHigh || null);
+    const fee = price => price * 0.029 + 0.30; // card processing, about 2.9% + 30 cents
+    const round99 = x => Math.max(Math.floor(x) + 0.99, 0.99);
+
+    let suggestedPrice = null, profit = null, profitFreeShip = null, marginAtMarket = null, marketProfit = null;
+    if (cost) {
+        suggestedPrice = round99((cost + 0.30) / (1 - targetMargin / 100 - 0.029));
+        profit = suggestedPrice - cost - fee(suggestedPrice);
+        if (shipping !== null) profitFreeShip = profit - shipping;
+        if (marketMid) {
+            marketProfit = marketMid - cost - fee(marketMid);
+            marginAtMarket = (marketProfit / marketMid) * 100;
+        }
+    }
+    const scores = {
+        brandFit: clamp(ai.brandFit),
+        demand: clamp(ai.demand),
+        quality: clamp(ai.quality),
+        profit: profitScore(marginAtMarket)
+    };
+    const weights = { brandFit: 0.3, demand: 0.25, profit: 0.3, quality: 0.15 };
+    let total = 0, wsum = 0;
+    for (const [k, w] of Object.entries(weights)) if (scores[k] !== null) { total += scores[k] * w; wsum += w; }
+    const overall = Math.round(total / wsum);
+    const verdict = overall >= 75 ? "Strong fit" : overall >= 60 ? "Maybe" : "Pass";
+    const r2 = v => v === null ? null : Math.round(v * 100) / 100;
+
+    return {
+        evaluation: {
+            at: new Date().toISOString(),
+            overall, verdict,
+            pillar: ["TRAIN", "FUEL", "FOCUS"].includes(ai.pillar) ? ai.pillar : null,
+            scores,
+            why: { brandFit: String(ai.brandFitWhy || ""), demand: String(ai.demandWhy || ""), quality: String(ai.qualityWhy || "") },
+            pros: (ai.pros || []).slice(0, 3).map(String),
+            risks: (ai.risks || []).slice(0, 3).map(String),
+            designIdea: String(ai.designIdea || ""),
+            summary: String(ai.summary || ""),
+            costRange,
+            money: {
+                cost: r2(cost), costKind, costNote,
+                shipping: r2(shipping), shippingKind,
+                targetMargin,
+                suggestedPrice: r2(suggestedPrice),
+                profit: r2(profit), profitFreeShip: r2(profitFreeShip),
+                marketLow: r2(marketLow), marketHigh: r2(marketHigh),
+                marginAtMarket: marginAtMarket === null ? null : Math.round(marginAtMarket),
+                marketProfit: r2(marketProfit)
+            }
+        }
+    };
 }
