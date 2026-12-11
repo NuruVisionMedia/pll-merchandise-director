@@ -157,7 +157,13 @@ async function printifyDetails(token, id) {
                 colors = [...new Set(variants.map(x => x.options && x.options.color).filter(Boolean))];
                 sizes = [...new Set(variants.map(x => x.options && x.options.size).filter(Boolean))];
             } catch (e) { /* skip this shop's variants */ }
-            const loc = p.location || {};
+            let loc = p.location || {};
+            if (!loc.country) {
+                try {
+                    const full = await cached(`printify:shop:${p.id}`, DAY * 7, () => getJson(`https://api.printify.com/v1/catalog/print_providers/${p.id}.json`, token));
+                    loc = (full && full.location) || {};
+                } catch (e) { /* location is optional */ }
+            }
             return {
                 id: p.id,
                 name: p.title,
