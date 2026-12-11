@@ -71,9 +71,11 @@ const Dashboard = {
                             ? `<span>Shopify ID: ${item.shopifyProductId}</span>`
                             : ""
                     }
+                    ${typeof Evaluate !== "undefined" ? Evaluate.cardHtml(item) : ""}
                 </div>
 
                 <div class="queue-actions">
+                    ${typeof Evaluate !== "undefined" ? Evaluate.buttonHtml(item) : ""}
                     ${
                         !item.approved &&
                         item.status !== "Rejected by Merchandise Director"
@@ -452,6 +454,12 @@ const Dashboard = {
     },
 
     attachQueueItemEvents() {
+        document
+            .querySelectorAll(".evaluateQueueItem")
+            .forEach(button => {
+                button.addEventListener("click", () => Evaluate.run(button.dataset.id));
+            });
+
         document
             .querySelectorAll(".approveQueueItem")
             .forEach(button => {
