@@ -22,6 +22,7 @@ const Dashboard = {
         this.render = (...args) => {
             const out = draw(...args);
             if (typeof Pipeline !== "undefined") Pipeline.renderBar();
+            if (typeof Catalog !== "undefined") Catalog.renderPanel();
             return out;
         };
         Queue.init();
