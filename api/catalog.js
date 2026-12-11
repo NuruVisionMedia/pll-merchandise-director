@@ -670,6 +670,11 @@ Answer with JSON only:
             marginAtMarket = (marketProfit / marketMid) * 100;
         }
     }
+    const pct = (p, price) => p === null || !price ? null : Math.round((p / price) * 100);
+    let marketProfitFreeShip = null;
+    if (cost && marketMid && shipping !== null) marketProfitFreeShip = marketProfit - shipping;
+    {
+    }
     const scores = {
         brandFit: clamp(ai.brandFit),
         demand: clamp(ai.demand),
@@ -703,7 +708,12 @@ Answer with JSON only:
                 profit: r2(profit), profitFreeShip: r2(profitFreeShip),
                 marketLow: r2(marketLow), marketHigh: r2(marketHigh),
                 marginAtMarket: marginAtMarket === null ? null : Math.round(marginAtMarket),
-                marketProfit: r2(marketProfit)
+                marketProfit: r2(marketProfit),
+                marketMid: r2(marketMid),
+                marginAtSuggested: pct(profit, suggestedPrice),
+                marginAtSuggestedFreeShip: pct(profitFreeShip, suggestedPrice),
+                marketProfitFreeShip: r2(marketProfitFreeShip),
+                marginAtMarketFreeShip: pct(marketProfitFreeShip, marketMid)
             }
         }
     };
