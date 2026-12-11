@@ -58,13 +58,31 @@ const Evaluate = {
                 ${m.costNote ? `<div style="opacity:.75">${this.esc(m.costNote)}</div>` : ""}
                 ${sizes}
                 <div><b>Market price:</b> ${m.marketLow ? `${this.money(m.marketLow)}–${this.money(m.marketHigh)}` : "—"} <span style="opacity:.7">(Claude's estimate for similar branded products)</span></div>
-                <div><b>Suggested price at ${m.targetMargin}% margin:</b> ${this.money(m.suggestedPrice)} → profit ${this.money(m.profit)} per sale after card fees${m.profitFreeShip !== null && m.profitFreeShip !== undefined ? `, or ${this.money(m.profitFreeShip)} if you offer free shipping` : ""}</div>
+                ${this.priceTable(m)}
             </div>
             ${e.pros.length ? `<div style="margin-top:6px"><b style="color:#59c98a">Pros:</b> ${e.pros.map(x => this.esc(x)).join(" · ")}</div>` : ""}
             ${e.risks.length ? `<div><b style="color:#ff8b83">Risks:</b> ${e.risks.map(x => this.esc(x)).join(" · ")}</div>` : ""}
             ${e.designIdea ? `<div><b style="color:#f0c36a">Design idea:</b> ${this.esc(e.designIdea)}</div>` : ""}
             <div style="opacity:.6;margin-top:6px">Advice only. You still decide with Approve or Reject.</div>
         </div>`;
+    },
+
+    // Margin at two prices side by side: the lowest price that still hits the target margin, and the typical market price.
+    priceTable(m) {
+        if (!m.suggestedPrice) return "";
+        const pct = v => v === null || v === undefined ? "—" : v + "%";
+        const free = (p, mg) => p === null || p === undefined ? "—" : `${this.money(p)} (${pct(mg)})`;
+        const cell = "padding:3px 8px;border-top:1px solid #2b3a52;text-align:left";
+        const row = (label, price, profit, margin, fp, fm) => `<tr>
+            <td style="${cell}">${label}</td><td style="${cell}"><b>${this.money(price)}</b></td>
+            <td style="${cell}">${this.money(profit)}</td><td style="${cell}"><b>${pct(margin)}</b></td><td style="${cell}">${free(fp, fm)}</td></tr>`;
+        return `
+            <table style="border-collapse:collapse;margin-top:6px;width:100%;font-size:13px">
+                <tr style="opacity:.75"><th style="${cell};border-top:0">Price</th><th style="${cell};border-top:0"></th><th style="${cell};border-top:0">Profit per sale</th><th style="${cell};border-top:0">Margin</th><th style="${cell};border-top:0">With free shipping</th></tr>
+                ${row(`Lowest for ${m.targetMargin}% (floor)`, m.suggestedPrice, m.profit, m.marginAtSuggested, m.profitFreeShip, m.marginAtSuggestedFreeShip)}
+                ${m.marketMid ? row("Typical market (middle)", m.marketMid, m.marketProfit, m.marginAtMarket, m.marketProfitFreeShip, m.marginAtMarketFreeShip) : ""}
+            </table>
+            <div style="opacity:.7;margin-top:4px">Profit is after card fees (about 2.9% + 30¢); the customer pays shipping unless noted. The Profit score uses the typical market price. The floor is the lowest price that still meets your target margin, so price at or above it.</div>`;
     },
 
     async run(id) {
