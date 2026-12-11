@@ -51,7 +51,7 @@ const SYNONYMS = {
     hat: ["hat", "cap", "beanie", "snapback", "trucker", "bucket", "visor", "headwear"],
     cap: ["cap", "hat", "snapback", "trucker", "dad hat"],
     beanie: ["beanie", "knit", "toque"],
-    hoodie: ["hoodie", "hooded", "hoody", "pullover", "zip"],
+    hoodie: ["hoodie", "hooded", "hoody"],
     sweatshirt: ["sweatshirt", "crewneck", "pullover"],
     tee: ["tee", "t-shirt", "tshirt", "shirt"],
     "t-shirt": ["t-shirt", "tee", "tshirt", "shirt"],
@@ -424,9 +424,29 @@ async function rank(body) {
     const items = (Array.isArray(body.candidates) ? body.candidates : []).filter(c => c && c.image && /^https:\/\//.test(c.image)).slice(0, 12);
     if (!items.length) throw new Error("There are no results with pictures to compare.");
     const content = [imageBlock(body.image, body.mime), { type: "text", text: "Reference photo above. Candidates follow, each labeled with its number." }];
-    items.forEach((c, i) => {
+    // Download each catalog picture here and send it to Claude directly
+    // (Printify and Printful block Claude from fetching their picture links itself).
+    const pics = await Promise.all(items.map(async c => {
+        try {
+            const r = await fetch(c.image, { headers: { "User-Agent": "PLL-Merchandise-Director" } });
+            if (!r.ok) return null;
+            let type = (r.headers.get("content-type") || "").split(";")[0].trim();
+            const buf = Buffer.from(await r.arrayBuffer());
+            if (buf.length > 3_500_000) return null;
+            if (!/^image\/(png|jpeg|gif|webp)$/.test(type)) {
+                type = buf[0] === 0x89 ? "image/png" : buf[0] === 0xff ? "image/jpeg" : buf.slice(8, 12).toString() === "WEBP" ? "image/webp" : "";
+                if (!type) return null;
+            }
+            return { type: "base64", media_type: type, data: buf.toString("base64") };
+        } catch (e) { return null; }
+    }));
+    const usable = items.map((c, i) => ({ c, pic: pics[i] })).filter(x => x.pic);
+    if (!usable.length) throw new Error("Could not load the catalog pictures to compare.");
+    items.length = 0;
+    usable.forEach(({ c, pic }, i) => {
+        items.push(c);
         content.push({ type: "text", text: `Candidate ${i + 1}: ${String(c.name || "").slice(0, 80)}` });
-        content.push({ type: "image", source: { type: "url", url: c.image } });
+        content.push({ type: "image", source: pic });
     });
     content.push({ type: "text", text: `Rank the candidates by how closely the blank garment or item matches the reference photo's product type, cut and style (ignore printed logos and the color of the catalog photo). Answer with JSON only: {"order":[candidate numbers, best first],"why":"one short sentence about the best match"}` });
     const out = await claude(content, 300);
