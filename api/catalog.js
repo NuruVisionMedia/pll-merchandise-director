@@ -51,7 +51,7 @@ const SYNONYMS = {
     hat: ["hat", "cap", "beanie", "snapback", "trucker", "bucket", "visor", "headwear"],
     cap: ["cap", "hat", "snapback", "trucker", "dad hat"],
     beanie: ["beanie", "knit", "toque"],
-    hoodie: ["hoodie", "hooded", "hoody", "pullover", "zip"],
+    hoodie: ["hoodie", "hooded", "hoody"],
     sweatshirt: ["sweatshirt", "crewneck", "pullover"],
     tee: ["tee", "t-shirt", "tshirt", "shirt"],
     "t-shirt": ["t-shirt", "tee", "tshirt", "shirt"],
@@ -264,6 +264,7 @@ async function printfulDetails(token, id) {
 /* ---------- handler ---------- */
 
 export default async function handler(req, res) {
+    if (req.method === "POST") return actions(req, res);
     if (req.method !== "GET") return res.status(405).json({ success: false, message: "Method not allowed." });
 
     const tokens = {
@@ -297,6 +298,7 @@ export default async function handler(req, res) {
     const wanted = q.source === "printify" || q.source === "printful" ? [q.source] : ["printify", "printful"];
     const words = query.toLowerCase().split(/[\s,]+/).filter(w => w.length > 1).map(wordForms);
     const limit = Math.min(Number(q.limit) || 40, 100);
+    const offset = Math.max(Number(q.offset) || 0, 0);
 
     const notes = [];
     const results = [];
@@ -317,6 +319,23 @@ export default async function handler(req, res) {
         }
     }));
 
+    // Nothing matched every word: show the closest matches (at least half the words) instead.
+    let loose = false;
+    if (!results.length && words.length > 1) {
+        loose = true;
+        await Promise.all(wanted.filter(s => tokens[s]).map(async source => {
+            try {
+                const list = source === "printify" ? await printifyList(tokens.printify) : await printfulList(tokens.printful);
+                for (const item of list) {
+                    let hits = 0, score = 0;
+                    for (const w of words) { const s1 = scoreItem(item, [w]); if (s1) { hits++; score += s1; } }
+                    if (hits >= Math.ceil(words.length / 2)) results.push({ ...item, score: score + hits * 20 });
+                }
+            } catch (e) { /* already reported above */ }
+        }));
+        if (results.length) notes.push(`No product matched every word, so these are the closest matches.`);
+    }
+
     results.sort((a, b) => b.score - a.score || a.name.localeCompare(b.name));
     const counts = {
         printify: results.filter(r => r.source === "printify").length,
@@ -328,7 +347,223 @@ export default async function handler(req, res) {
         query,
         counts,
         total: results.length,
-        results: results.slice(0, limit).map(({ description, score, ...r }) => ({ ...r, summary: description.slice(0, 160) })),
+        offset,
+        loose,
+        results: results.slice(offset, offset + limit).map(({ description, score, ...r }) => ({ ...r, summary: description.slice(0, 160) })),
         notes
     });
+}
+
+
+/* ---------- actions that cost money or create something (POST) ----------
+   describe : Claude reads a reference photo and turns it into search words   (about 0.2 cents)
+   rank     : Claude puts the results that look most like the photo first     (about 2 cents)
+   cost     : exact Printify cost, read from an unpublished draft in Printify (free, never published)
+   Each needs the PLLCA connector key (the same key the Merchandise Director already stores), so nobody
+   else who finds the page can spend money or create drafts. */
+
+const okKeys = new Map();
+async function keyAccepted(key) {
+    if (!key) return false;
+    const hit = okKeys.get(key);
+    if (hit && Date.now() - hit < 10 * 60 * 1000) return true;
+    try {
+        const r = await fetch("https://pll-creative-agent.vercel.app/api/mcp?key=" + encodeURIComponent(key), {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" })
+        });
+        if (r.ok) { okKeys.set(key, Date.now()); return true; }
+    } catch (e) { /* treat as not accepted */ }
+    return false;
+}
+
+const HAIKU = "claude-haiku-4-5-20251001";
+async function claude(content, maxTokens = 600) {
+    const apiKey = process.env.ANTHROPIC_API_KEY;
+    if (!apiKey) throw new Error("ANTHROPIC_API_KEY is not set in Vercel.");
+    const r = await fetch("https://api.anthropic.com/v1/messages", {
+        method: "POST",
+        headers: { "x-api-key": apiKey, "anthropic-version": "2023-06-01", "content-type": "application/json" },
+        body: JSON.stringify({ model: HAIKU, max_tokens: maxTokens, messages: [{ role: "user", content }] })
+    });
+    const d = await r.json();
+    if (!r.ok) throw new Error((d.error && d.error.message) || `Claude error ${r.status}`);
+    const text = (d.content || []).map(c => c.text || "").join("");
+    const m = text.match(/\{[\s\S]*\}/);
+    if (!m) throw new Error("Claude did not answer in the expected format.");
+    return JSON.parse(m[0]);
+}
+
+function imageBlock(image, mime) {
+    const data = String(image || "").replace(/^data:[^,]+,/, "");
+    if (!data) throw new Error("No photo was sent.");
+    if (data.length > 4_000_000) throw new Error("The photo is too large. Try a smaller one.");
+    return { type: "image", source: { type: "base64", media_type: /^image\/(png|jpeg|gif|webp)$/.test(mime) ? mime : "image/jpeg", data } };
+}
+
+async function describe(body) {
+    const out = await claude([
+        imageBlock(body.image, body.mime),
+        { type: "text", text: `This is a reference photo for finding a similar BLANK product in print-on-demand catalogs (Printify, Printful) to put our own logo on. Ignore any printed logos, text or graphics; describe the blank item itself.
+Answer with JSON only:
+{"product":"the product type in 1-3 plain catalog words, e.g. pullover hoodie, dad hat, tank top, water bottle, mug",
+ "color":"main color in one common word, or empty",
+ "details":["3 to 6 short style details, e.g. heavyweight, kangaroo pocket, cropped, curved brim"],
+ "summary":"one short sentence describing the item"}` }
+    ]);
+    return {
+        product: String(out.product || "").trim(),
+        color: String(out.color || "").trim(),
+        details: Array.isArray(out.details) ? out.details.slice(0, 6).map(String) : [],
+        summary: String(out.summary || "").trim()
+    };
+}
+
+async function rank(body) {
+    const items = (Array.isArray(body.candidates) ? body.candidates : []).filter(c => c && c.image && /^https:\/\//.test(c.image)).slice(0, 12);
+    if (!items.length) throw new Error("There are no results with pictures to compare.");
+    const content = [imageBlock(body.image, body.mime), { type: "text", text: "Reference photo above. Candidates follow, each labeled with its number." }];
+    // Download each catalog picture here and send it to Claude directly
+    // (Printify and Printful block Claude from fetching their picture links itself).
+    const pics = await Promise.all(items.map(async c => {
+        try {
+            const r = await fetch(c.image, { headers: { "User-Agent": "PLL-Merchandise-Director" } });
+            if (!r.ok) return null;
+            let type = (r.headers.get("content-type") || "").split(";")[0].trim();
+            const buf = Buffer.from(await r.arrayBuffer());
+            if (buf.length > 3_500_000) return null;
+            if (!/^image\/(png|jpeg|gif|webp)$/.test(type)) {
+                type = buf[0] === 0x89 ? "image/png" : buf[0] === 0xff ? "image/jpeg" : buf.slice(8, 12).toString() === "WEBP" ? "image/webp" : "";
+                if (!type) return null;
+            }
+            return { type: "base64", media_type: type, data: buf.toString("base64") };
+        } catch (e) { return null; }
+    }));
+    const usable = items.map((c, i) => ({ c, pic: pics[i] })).filter(x => x.pic);
+    if (!usable.length) throw new Error("Could not load the catalog pictures to compare.");
+    items.length = 0;
+    usable.forEach(({ c, pic }, i) => {
+        items.push(c);
+        content.push({ type: "text", text: `Candidate ${i + 1}: ${String(c.name || "").slice(0, 80)}` });
+        content.push({ type: "image", source: pic });
+    });
+    content.push({ type: "text", text: `Rank the candidates by how closely the blank garment or item matches the reference photo's product type, cut and style (ignore printed logos and the color of the catalog photo). Answer with JSON only: {"order":[candidate numbers, best first],"why":"one short sentence about the best match"}` });
+    const out = await claude(content, 300);
+    const order = (out.order || []).map(n => items[Number(n) - 1]).filter(Boolean);
+    for (const c of items) if (!order.includes(c)) order.push(c);
+    return { order: order.map(c => ({ source: c.source, id: c.id })), why: String(out.why || "") };
+}
+
+// A tiny plain image, used only so Printify accepts the hidden cost-check draft.
+const PLACEHOLDER_PNG = "iVBORw0KGgoAAAANSUhEUgAAAZAAAAGQCAIAAAAP3aGbAAAD40lEQVR42u3UMQ0AAAzDsPLHVlBFsWOSDSFHUoAnIgFgWACGBRgWgGEBGBZgWACGBWBYgGEBGBaAYQGGBWBYAIYFGBaAYQEYFmBYAIYFYFiAYQEYFoBhAYYFYFgAhgUYFoBhAYYFYFgAhgUYFoBhARgWYFgAhgVgWIBhARgWgGEBhgVgWACGBRgWgGEBGBZgWACGBWBYgGEBGBaAYQGGBWBYAIYFGBaAYQGGBWBYAIYFGBaAYQEYFmBYAIYFYFiAYQEYFoBhAYYFYFgAhgUYFoBhARgWYFgAhgVgWIBhARgWgGEBhgVgWACGBRgWgGEBhgVgWACGBRgWgGEBGBZgWACGBWBYgGEBGBaAYQGGBWBYAIYFGBaAYQEYFmBYAIYFYFiAYQEYFoBhAYYFYFgAhgUYFoBhAYYFYFgAhgUYFoBhARgWYFgAhgVgWIBhARgWgGEBhgVgWACGBRgWgGEBGBZgWACGBWBYgGEBGBaAYQGGBWBYAIYFGBaAYQGGBWBYAIYFGBaAYQEYFmBYAIYFYFiAYQEYFoBhAYYFYFgAhgUYFoBhARgWYFgAhgVgWIBhARgWgGEBhgVgWACGBRgWgGEBhgVgWACGBRgWgGEBGBZgWACGBWBYgGEBGBaAYQGGBWBYAIYFGBaAYQEYFmBYAIYFYFiAYQEYFoBhAYYFYFgAhgUYFoBhAYYFYFgAhgUYFoBhARgWYFgAhgVgWIBhARgWgGEBhgVgWACGBRgWgGEBGBZgWACGBWBYgGEBGBaAYQGGBWBYAIYFGBaAYQGGBWBYAIYFGBaAYQEYFmBYAIYFYFiAYQEYFoBhAYYFYFgAhgUYFoBhARgWYFgAhgVgWIBhARgWgGEBhgVgWIBhSQAYFoBhAYYFYFgAhgUYFoBhARgWYFgAhgVgWIBhARgWgGEBhgVgWACGBRgWgGEBGBZgWACGBWBYgGEBGBaAYQGGBWBYgGEBGBaAYQGGBWBYAIYFGBaAYQEYFmBYAIYFYFiAYQEYFoBhAYYFYFgAhgUYFoBhARgWYFgAhgVgWIBhARgWgGEBhgVgWIBhARgWgGEBhgVgWACGBRgWgGEBGBZgWACGBWBYgGEBGBaAYQGGBWBYAIYFGBaAYQEYFmBYAIYFYFiAYQEYFoBhAYYFYFiAYQEYFoBhAYYFYFgAhgUYFoBhARgWYFgAhgVgWIBhARgWgGEBhgVgWACGBRgWgGEBGBZgWACGBWBYgGEBGBaAYQGGBWBYgGEBGBaAYQGGBWBYAIYFGBaAYQEYFmBYAIYFYFiAYQEYFoBhAYYFYFgAhgUYFoBhARgWYFgAhgVgWIBhAVwaQTR7iw5NHoQAAAAASUVORK5CYII=";
+
+async function printifySend(path, token, method, payload) {
+    const res = await fetch("https://api.printify.com" + path, {
+        method,
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", "User-Agent": "PLL-Merchandise-Director" },
+        body: payload ? JSON.stringify(payload) : undefined
+    });
+    const text = await res.text();
+    let data = null; try { data = JSON.parse(text); } catch (e) { /* */ }
+    if (!res.ok) throw new Error(`Printify ${res.status}: ${(data && (data.message || JSON.stringify(data.errors || data))) || text.slice(0, 200)}`);
+    return data;
+}
+
+async function printifyShop(token) {
+    return cached("printify:shop", DAY, async () => {
+        const shops = await getJson("https://api.printify.com/v1/shops.json", token);
+        const list = Array.isArray(shops) ? shops : (shops.data || []);
+        if (!list.length) throw new Error("No Printify store found on this account.");
+        return list.find(s => /shopify/i.test(s.sales_channel || "")) || list[0];
+    });
+}
+
+function costSummary(product, details) {
+    const enabled = (product.variants || []).filter(v => v.is_enabled !== false && Number.isFinite(Number(v.cost)));
+    const byId = new Map((details || []).map(v => [v.id, v]));
+    const rows = enabled.map(v => {
+        const opt = (byId.get(v.id) || {}).options || {};
+        return { id: v.id, title: v.title, size: opt.size || "", color: opt.color || "", cost: Number(v.cost) / 100 };
+    });
+    const sizes = new Map();
+    for (const r of rows) {
+        const k = r.size || r.title;
+        const prev = sizes.get(k);
+        sizes.set(k, prev ? { min: Math.min(prev.min, r.cost), max: Math.max(prev.max, r.cost) } : { min: r.cost, max: r.cost });
+    }
+    const costs = rows.map(r => r.cost);
+    return {
+        min: costs.length ? Math.min(...costs) : null,
+        max: costs.length ? Math.max(...costs) : null,
+        bySize: [...sizes.entries()].map(([size, v]) => ({ size, min: v.min, max: v.max })),
+        variantsChecked: rows.length
+    };
+}
+
+async function exactCost(body, token) {
+    const blueprintId = Number(body.blueprintId), providerId = Number(body.providerId);
+    if (!blueprintId || !providerId) throw new Error("Pick a Printify product and print shop first.");
+    const shop = await printifyShop(token);
+    const title = `PLL cost check · ${blueprintId} · ${providerId} (do not publish)`;
+    const v = await getJson(`https://api.printify.com/v1/catalog/blueprints/${blueprintId}/print_providers/${providerId}/variants.json`, token);
+    const variants = v.variants || [];
+    if (!variants.length) throw new Error("This print shop lists no sizes or colors for this product.");
+
+    // Reuse an earlier cost-check draft for the same product and shop if there is one.
+    let product = null;
+    for (let page = 1; page <= 10 && !product; page++) {
+        const list = await getJson(`https://api.printify.com/v1/shops/${shop.id}/products.json?limit=50&page=${page}`, token);
+        const data = list.data || [];
+        product = data.find(p => p.title === title) || null;
+        if (!list.next_page_url || !data.length) break;
+    }
+
+    if (!product) {
+        // Printify allows up to 100 sizes/colors per product. Cost depends mainly on size,
+        // so check every size in up to a few colors (black and white first).
+        const colors = [...new Set(variants.map(x => (x.options || {}).color).filter(Boolean))];
+        const pickColors = [...colors.filter(c => /^(black|white)$/i.test(c)), ...colors.filter(c => !/^(black|white)$/i.test(c))];
+        let chosen = [];
+        for (const c of (pickColors.length ? pickColors : [null])) {
+            const add = variants.filter(x => !c || (x.options || {}).color === c);
+            if (chosen.length && chosen.length + add.length > 100) break;
+            chosen = chosen.concat(add).slice(0, 100);
+            if (chosen.length >= 60) break;
+        }
+        const position = ((variants[0].placeholders || [])[0] || {}).position || "front";
+        const upload = await printifySend("/v1/uploads/images.json", token, "POST", { file_name: "pll-cost-check.png", contents: PLACEHOLDER_PNG });
+        product = await printifySend(`/v1/shops/${shop.id}/products.json`, token, "POST", {
+            title,
+            description: "Made by the PLL Merchandise Director only to read Printify's exact cost. Not published to any store.",
+            blueprint_id: blueprintId,
+            print_provider_id: providerId,
+            variants: chosen.map(x => ({ id: x.id, price: 9999, is_enabled: true })),
+            print_areas: [{ variant_ids: chosen.map(x => x.id), placeholders: [{ position, images: [{ id: upload.id, x: 0.5, y: 0.5, scale: 0.2, angle: 0 }] }] }]
+        });
+    } else {
+        product = await getJson(`https://api.printify.com/v1/shops/${shop.id}/products/${product.id}.json`, token);
+    }
+    return { productId: product.id, shop: shop.title, ...costSummary(product, variants), note: "Cost of the blank plus one front print, before shipping. Read from an unpublished draft in Printify." };
+}
+
+async function actions(req, res) {
+    const body = req.body || {};
+    const key = String(req.headers["x-pllca-key"] || body.key || "").trim();
+    if (!(await keyAccepted(key))) {
+        return res.status(401).json({ success: false, message: "Connect the shared product list (your PLLCA key) at the top of the page first. Photo search and exact cost need it." });
+    }
+    try {
+        if (body.action === "describe") return res.status(200).json({ success: true, ...(await describe(body)) });
+        if (body.action === "rank") return res.status(200).json({ success: true, ...(await rank(body)) });
+        if (body.action === "cost") {
+            const token = (process.env.PRINTIFY_TOKEN || "").trim();
+            if (!token) return res.status(400).json({ success: false, message: "PRINTIFY_TOKEN is not set in Vercel." });
+            return res.status(200).json({ success: true, ...(await exactCost(body, token)) });
+        }
+        return res.status(400).json({ success: false, message: "Unknown action." });
+    } catch (e) {
+        console.error("catalog action", body.action, e.message);
+        return res.status(502).json({ success: false, message: e.message });
+    }
 }

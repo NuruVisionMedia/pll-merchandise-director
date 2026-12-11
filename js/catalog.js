@@ -10,7 +10,8 @@ shared product list for your review; nothing is listed or charged.
 const Catalog = {
 
     panel: null,
-    state: { query: "", source: "both", results: [], counts: null, notes: [], loading: false, error: "", open: {} },
+    state: { query: "", source: "both", results: [], counts: null, total: 0, notes: [], loading: false, more: false, error: "", open: {},
+             photo: null, photoInfo: null, photoBusy: "", ranked: "", costs: {} },
 
     esc(s) {
         return String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -44,12 +45,33 @@ const Catalog = {
                     <option value="printful" ${s.source === "printful" ? "selected" : ""}>Printful only</option>
                 </select>
                 <button type="submit">${s.loading ? "Searching…" : "Search"}</button>
+                <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;background:#33415c;border-radius:8px;padding:8px 12px;font-weight:600">
+                    📷 Search by photo
+                    <input id="catalogPhoto" type="file" accept="image/*" style="display:none">
+                </label>
             </form>
+            <div style="font-size:12px;opacity:.75;margin-top:4px">Tip: you can also paste a picture (⌘V) anywhere on this panel. Reading a photo costs about 0.2¢ (Claude).</div>
+            ${this.photoHtml()}
             <div id="catalogOut">${this.resultsHtml()}</div>`;
         p.querySelector("#catalogForm").onsubmit = (e) => {
             e.preventDefault();
             this.search(p.querySelector("#catalogQuery").value, p.querySelector("#catalogSource").value);
         };
+        p.querySelector("#catalogPhoto").onchange = (e) => { const f = e.target.files && e.target.files[0]; if (f) this.photoSearch(f); };
+        if (!p.dataset.paste) {
+            p.dataset.paste = "1";
+            p.addEventListener("paste", (e) => {
+                const item = [...(e.clipboardData && e.clipboardData.items || [])].find(i => i.type.startsWith("image/"));
+                if (item) { e.preventDefault(); this.photoSearch(item.getAsFile()); }
+            });
+        }
+        const rankBtn = p.querySelector("#catalogRank");
+        if (rankBtn) rankBtn.onclick = () => this.rankByPhoto();
+        const clearBtn = p.querySelector("#catalogPhotoClear");
+        if (clearBtn) clearBtn.onclick = () => { s.photo = null; s.photoInfo = null; s.ranked = ""; this.draw(); };
+        const moreBtn = p.querySelector("#catalogMore");
+        if (moreBtn) moreBtn.onclick = () => this.loadMore();
+        p.querySelectorAll(".catCost").forEach(b => b.onclick = () => this.exactCost(b.dataset.bp, b.dataset.pp));
         p.querySelectorAll(".catDetails").forEach(b => b.onclick = () => this.toggle(b.dataset.source, b.dataset.id));
         p.querySelectorAll(".catAdd").forEach(b => b.onclick = () => this.addToQueue(b.dataset.source, b.dataset.id));
     },
@@ -61,7 +83,9 @@ const Catalog = {
         const notes = (s.notes || []).map(n => `<p style="color:#ffd27a">${this.esc(n)}</p>`).join("");
         if (!s.counts) return notes + `<p style="opacity:.8">Search looks at real blank products you can put your designs on. Same-meaning words are included (hat also finds caps and beanies).</p>`;
         if (!s.results.length) return notes + `<p>No matches for "${this.esc(s.query)}". Try a simpler word.</p>`;
-        const head = `<p>${s.results.length} shown · Printify ${s.counts.printify} · Printful ${s.counts.printful}</p>`;
+        const head = `<p>${s.results.length} of ${s.total} shown · Printify ${s.counts.printify} · Printful ${s.counts.printful}${s.ranked ? ` · <b>sorted by closest look</b>` : ""}</p>`;
+        const more = s.results.length < s.total
+            ? `<p style="text-align:center;margin-top:12px"><button type="button" id="catalogMore">${s.more ? "Loading…" : `Show more (${s.total - s.results.length} left)`}</button></p>` : "";
         const cards = s.results.map(r => {
             const key = `${r.source}:${r.id}`;
             const open = s.open[key];
@@ -80,7 +104,7 @@ const Catalog = {
                 ${open ? this.detailsHtml(open) : ""}
             </div>`;
         }).join("");
-        return notes + head + `<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:12px">${cards}</div>`;
+        return notes + head + `<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:12px">${cards}</div>` + more;
     },
 
     detailsHtml(d) {
@@ -98,10 +122,11 @@ const Catalog = {
             body = (d.printShops || []).map(s => `
                 <div style="border-top:1px solid #2b3a52;padding-top:4px">
                     <b>${this.esc(s.name)}</b> <span style="opacity:.75">${this.esc(s.location)}</span><br>
-                    Colors: ${list(s.colors, 20)}<br>Sizes: ${list(s.sizes)}
+                    Colors: ${list(s.colors, 20)}<br>Sizes: ${list(s.sizes)}<br>
+                    ${this.costHtml(d.id, s.id)}
                 </div>`).join("") +
                 (d.moreShops ? `<div style="opacity:.75">+${d.moreShops} more print shops</div>` : "") +
-                `<div style="opacity:.75">${this.esc(d.costNote)}</div>`;
+                `<div style="opacity:.75">"Exact cost" makes a hidden draft in your Printify account to read the price. It is free and never published.</div>`;
         }
         return `<div style="font-size:12px;display:flex;flex-direction:column;gap:4px">${body}</div>`;
     },
@@ -111,17 +136,135 @@ const Catalog = {
         s.query = String(query || "").trim();
         s.source = source || "both";
         if (!s.query) return;
-        s.loading = true; s.error = ""; s.open = {};
+        s.loading = true; s.error = ""; s.open = {}; s.ranked = "";
         this.draw();
         try {
             const res = await fetch(`/api/catalog?q=${encodeURIComponent(s.query)}&source=${s.source}&limit=60`);
             const data = await res.json();
             if (!data.success) throw new Error(data.message || "Search failed.");
-            s.results = data.results; s.counts = data.counts; s.notes = data.notes || [];
+            s.results = data.results; s.counts = data.counts; s.total = data.total || data.results.length; s.notes = data.notes || [];
         } catch (e) {
             s.error = "Search failed: " + e.message; s.results = []; s.counts = null;
         }
         s.loading = false;
+        this.draw();
+    },
+
+    async loadMore() {
+        const s = this.state;
+        if (s.more) return;
+        s.more = true; this.draw();
+        try {
+            const res = await fetch(`/api/catalog?q=${encodeURIComponent(s.query)}&source=${s.source}&limit=60&offset=${s.results.length}`);
+            const data = await res.json();
+            if (!data.success) throw new Error(data.message || "Could not load more.");
+            const seen = new Set(s.results.map(r => `${r.source}:${r.id}`));
+            s.results = s.results.concat(data.results.filter(r => !seen.has(`${r.source}:${r.id}`)));
+        } catch (e) { s.notes = [e.message]; }
+        s.more = false; this.draw();
+    },
+
+    // The actions below spend a little money or create a hidden draft, so they send the PLLCA key.
+    async act(payload) {
+        const key = (typeof Pipeline !== "undefined" && Pipeline.key()) || "";
+        const res = await fetch("/api/catalog", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "x-pllca-key": key },
+            body: JSON.stringify(payload)
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!data.success) throw new Error(data.message || "Something went wrong.");
+        return data;
+    },
+
+    // Shrink the photo before sending (max 1024 px, JPEG) so it is quick and cheap to read.
+    shrink(file) {
+        return new Promise((resolve, reject) => {
+            const img = new Image();
+            const url = URL.createObjectURL(file);
+            img.onload = () => {
+                const scale = Math.min(1, 1024 / Math.max(img.width, img.height));
+                const c = document.createElement("canvas");
+                c.width = Math.round(img.width * scale); c.height = Math.round(img.height * scale);
+                const g = c.getContext("2d");
+                g.fillStyle = "#fff"; g.fillRect(0, 0, c.width, c.height);
+                g.drawImage(img, 0, 0, c.width, c.height);
+                URL.revokeObjectURL(url);
+                resolve(c.toDataURL("image/jpeg", 0.85));
+            };
+            img.onerror = () => { URL.revokeObjectURL(url); reject(new Error("That file could not be read as a picture.")); };
+            img.src = url;
+        });
+    },
+
+    photoHtml() {
+        const s = this.state;
+        if (!s.photo) return "";
+        const i = s.photoInfo;
+        return `
+            <div style="display:flex;gap:12px;align-items:flex-start;margin-top:10px;background:#0f1724;border-radius:10px;padding:10px">
+                <img src="${s.photo}" alt="" style="width:90px;height:90px;object-fit:contain;background:#fff;border-radius:8px">
+                <div style="flex:1;font-size:13px">
+                    ${s.photoBusy ? `<p>${this.esc(s.photoBusy)}</p>` : ""}
+                    ${i ? `<div><b>Claude sees:</b> ${this.esc(i.summary)}</div>
+                           <div style="opacity:.8">Searching for <b>${this.esc(s.query)}</b>${i.details.length ? ` · details: ${this.esc(i.details.join(", "))}` : ""}. You can edit the words and search again.</div>` : ""}
+                    <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px">
+                        ${i && s.results.length ? `<button type="button" id="catalogRank">${s.photoBusy === "Comparing…" ? "Comparing…" : "Sort by closest look (about 2¢)"}</button>` : ""}
+                        <button type="button" id="catalogPhotoClear">Remove photo</button>
+                    </div>
+                    ${s.ranked ? `<div style="margin-top:6px;color:#7fd1a8">${this.esc(s.ranked)}</div>` : ""}
+                </div>
+            </div>`;
+    },
+
+    async photoSearch(file) {
+        const s = this.state;
+        s.photoInfo = null; s.ranked = ""; s.error = "";
+        try {
+            s.photo = await this.shrink(file);
+            s.photoBusy = "Reading the photo…"; this.draw();
+            const info = await this.act({ action: "describe", image: s.photo, mime: "image/jpeg" });
+            s.photoInfo = info;
+            s.photoBusy = "";
+            await this.search([info.color, info.product].filter(Boolean).join(" "), this.panel.querySelector("#catalogSource").value);
+            if (!s.results.length && info.color) await this.search(info.product, s.source);
+        } catch (e) {
+            s.photoBusy = ""; s.error = "Photo search: " + e.message; this.draw();
+        }
+    },
+
+    async rankByPhoto() {
+        const s = this.state;
+        if (!s.photo || s.photoBusy) return;
+        s.photoBusy = "Comparing…"; this.draw();
+        try {
+            const top = s.results.slice(0, 12);
+            const out = await this.act({ action: "rank", image: s.photo, mime: "image/jpeg", candidates: top.map(r => ({ source: r.source, id: r.id, name: r.name, image: r.image })) });
+            const order = out.order.map(o => top.find(r => r.source === o.source && String(r.id) === String(o.id))).filter(Boolean);
+            s.results = order.concat(s.results.filter(r => !order.includes(r)));
+            s.ranked = "Sorted the top 12 by closest look. " + (out.why || "");
+        } catch (e) { s.ranked = ""; s.notes = ["Could not compare: " + e.message]; }
+        s.photoBusy = ""; this.draw();
+    },
+
+    costHtml(bp, pp) {
+        const c = this.state.costs[`${bp}:${pp}`];
+        if (!c) return `<button type="button" class="catCost" data-bp="${bp}" data-pp="${pp}" style="margin-top:4px">Exact cost (free)</button>`;
+        if (c.loading) return `<span>Getting the exact cost… (about 10 seconds)</span>`;
+        if (c.error) return `<span style="color:#ff9b9b">${this.esc(c.error)}</span>`;
+        const money = n => "$" + Number(n).toFixed(2);
+        const price = c.min ? Pricing.calculate(c.max, 50) : null;
+        const sizes = (c.bySize || []).map(x => `${this.esc(x.size)} ${money(x.min)}${x.max !== x.min ? "–" + money(x.max) : ""}`).join(", ");
+        return `<div style="margin-top:4px;color:#ffd27a"><b>Exact cost: ${money(c.min)}${c.max !== c.min ? " – " + money(c.max) : ""}</b> before shipping<br>
+                <span style="opacity:.85">${sizes}</span>
+                ${price ? `<br>At a 50% margin on the highest cost: sell at about <b>${money(price.psychologicalPrice)}</b>` : ""}</div>`;
+    },
+
+    async exactCost(bp, pp) {
+        const k = `${bp}:${pp}`;
+        this.state.costs[k] = { loading: true }; this.draw();
+        try { this.state.costs[k] = await this.act({ action: "cost", blueprintId: bp, providerId: pp }); }
+        catch (e) { this.state.costs[k] = { error: e.message }; }
         this.draw();
     },
 
@@ -151,9 +294,13 @@ const Catalog = {
         if (!details || details.loading || details.error) {
             try { details = await this.loadDetails(source, id); } catch (e) { details = null; }
         }
+        const exact = source === "printify" && details && details.printShops
+            ? details.printShops.map(sh => this.state.costs[`${r.id}:${sh.id}`]).find(c => c && c.max)
+            : null;
         const catalog = {
             source, id: r.id, name: r.name, brand: r.brand, model: r.model, image: r.image,
-            cost: (details && details.cost) || null,
+            cost: (exact && exact.max) || (details && details.cost) || null,
+            costRange: exact ? { min: exact.min, max: exact.max, bySize: exact.bySize } : undefined,
             colors: details ? (details.colors || [...new Set((details.printShops || []).flatMap(s => s.colors))]) : (r.colors || []),
             printShops: details && details.printShops ? details.printShops.map(s => ({ id: s.id, name: s.name, location: s.location })) : undefined
         };
@@ -161,7 +308,7 @@ const Catalog = {
             product: `${r.name} (${label} #${r.id})`,
             supplier: label,
             pillar: "TRAIN",
-            averageCost: details && details.cost ? details.cost.toFixed(2) : null,
+            averageCost: exact ? exact.max.toFixed(2) : (details && details.cost ? details.cost.toFixed(2) : null),
             recommendation: "From catalog search: blank product to design on. Needs review.",
             catalog
         });
