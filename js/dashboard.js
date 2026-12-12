@@ -62,7 +62,9 @@ const Dashboard = {
                     <span>Recommendation: ${item.recommendation}</span>
                     <span>Status: ${item.status}</span>
                     ${
-                        item.shopifyId
+                        item.catalog && item.catalog.source === "printify"
+                            ? `<span>Printify product (after Approve: create in Printify, then send to Shopify as a hidden draft)</span>`
+                            : item.shopifyId
                             ? `<span>Existing Shopify Product (will UPDATE, not duplicate)</span>`
                             : `<span>New Product (will CREATE in Shopify)</span>`
                     }
@@ -72,6 +74,7 @@ const Dashboard = {
                             : ""
                     }
                     ${typeof Evaluate !== "undefined" ? Evaluate.cardHtml(item) : ""}
+                    ${typeof PrintifyPanel !== "undefined" ? PrintifyPanel.html(item) : ""}
                 </div>
 
                 <div class="queue-actions">
@@ -91,7 +94,7 @@ const Dashboard = {
                     }
 
                     ${
-                        item.approved && !item.addedToProducts
+                        item.approved && !item.addedToProducts && !(item.catalog && item.catalog.source === "printify")
                             ? `
                                 <button class="addQueueProduct" data-id="${item.id}">
                                     Add to Products
@@ -454,6 +457,7 @@ const Dashboard = {
     },
 
     attachQueueItemEvents() {
+        if (typeof PrintifyPanel !== "undefined") PrintifyPanel.attach();
         document
             .querySelectorAll(".evaluateQueueItem")
             .forEach(button => {

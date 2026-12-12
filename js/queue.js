@@ -75,6 +75,7 @@ const Queue = {
             approved: !["idea", "rejected"].includes(shared),
             addedToProducts: ["listed", "content_ready", "posted", "live"].includes(shared),
             shopifyProductId: d.shopifyProductId || p.shopify_id || null,
+            designUrl: d.designUrl || p.design_url || "",
             content: p.content || [],
             hiddenInMD: !!d.hiddenInMD
         };
@@ -95,6 +96,9 @@ const Queue = {
             margin: num(item.profitMargin),
             price: num(item.pricingReport && item.pricingReport.psychologicalPrice),
             shopify_id: item.shopifyProductId || item.shopifyId || undefined,
+            printify_id: (item.printify && item.printify.productId) || undefined,
+            mockup_url: (item.printify && item.printify.mockups && item.printify.mockups[0] && item.printify.mockups[0].src) || undefined,
+            design_url: item.designUrl || undefined,
             source: "merchandise-director",
             data: rest
         };

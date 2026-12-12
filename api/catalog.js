@@ -15,6 +15,8 @@ Keys (Vercel environment variables, never in the browser):
 ==========================================
 */
 
+import * as Printify from "./_printify.js";
+
 const DAY = 24 * 60 * 60 * 1000;
 const cache = {}; // kept while the server stays warm
 
@@ -557,6 +559,12 @@ async function actions(req, res) {
         if (body.action === "describe") return res.status(200).json({ success: true, ...(await describe(body)) });
         if (body.action === "evaluate") return res.status(200).json({ success: true, ...(await evaluate(body)) });
         if (body.action === "rank") return res.status(200).json({ success: true, ...(await rank(body)) });
+        if (["printify_create", "printify_status", "printify_publish"].includes(body.action)) {
+            const token = (process.env.PRINTIFY_TOKEN || "").trim();
+            if (!token) return res.status(400).json({ success: false, message: "PRINTIFY_TOKEN is not set in Vercel." });
+            const fn = { printify_create: Printify.create, printify_status: Printify.status, printify_publish: Printify.publish }[body.action];
+            return res.status(200).json({ success: true, printify: await fn(body, token) });
+        }
         if (body.action === "cost") {
             const token = (process.env.PRINTIFY_TOKEN || "").trim();
             if (!token) return res.status(400).json({ success: false, message: "PRINTIFY_TOKEN is not set in Vercel." });
