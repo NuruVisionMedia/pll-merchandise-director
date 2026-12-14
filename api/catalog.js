@@ -173,10 +173,16 @@ async function printifyDetails(token, id) {
         const shops = await Promise.all(provList.slice(0, 6).map(async p => {
             let colors = [], sizes = [], variantCount = 0, sizesByColor = null;
             try {
-                // Ask for out-of-stock sizes too, so we can tell "out of stock" from "never offered".
-                const v = await getJson(`${base}/print_providers/${p.id}/variants.json?show-out-of-stock=1`, token);
-                const every = v.variants || [];
-                const variants = every.filter(x => x.is_available !== false);
+                // Two lists from Printify: what can be ordered now, and the full list with out-of-stock sizes.
+                // Anything only on the full list is out of stock (Printify does not reliably flag it).
+                const [now, full] = await Promise.all([
+                    getJson(`${base}/print_providers/${p.id}/variants.json`, token),
+                    getJson(`${base}/print_providers/${p.id}/variants.json?show-out-of-stock=1`, token).catch(() => null)
+                ]);
+                const variants = (now.variants || []).filter(x => x.is_available !== false);
+                const orderable = new Set(variants.map(x => x.id));
+                const every = ((full && full.variants) || now.variants || []).map(x => ({ ...x, is_available: orderable.has(x.id) }));
+                for (const x of variants) if (!every.some(y => y.id === x.id)) every.push({ ...x, is_available: true });
                 variantCount = variants.length;
                 colors = [...new Set(variants.map(x => x.options && x.options.color).filter(Boolean))];
                 sizes = [...new Set(variants.map(x => x.options && x.options.size).filter(Boolean))];
