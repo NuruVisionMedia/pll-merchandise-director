@@ -20,7 +20,11 @@ async function pf(path, token, method = "GET", payload) {
     });
     const text = await res.text();
     let data = null; try { data = JSON.parse(text); } catch (e) { /* */ }
-    if (!res.ok) throw new Error(`Printify ${res.status}: ${(data && (data.message || JSON.stringify(data.errors || data))) || text.slice(0, 200)}`);
+    if (!res.ok) {
+        // Show Printify's own reason (it often says only "Validation failed." in message, with the detail in errors).
+        const detail = data && data.errors ? " " + JSON.stringify(data.errors).slice(0, 400) : "";
+        throw new Error(`Printify ${res.status}: ${(data && data.message) || text.slice(0, 200)}${detail}`);
+    }
     return data;
 }
 
@@ -205,19 +209,25 @@ export async function addSizes(body, token) {
     const addIds = add.map(([id]) => id);
 
     // Keep every existing variant as it is, turn the new ones on.
-    const variants = (p.variants || []).map(v => ({ id: v.id, price: addIds.includes(v.id) ? price : v.price, is_enabled: v.is_enabled || addIds.includes(v.id) }));
+    const variants = (p.variants || []).map(v => ({ id: v.id, price: addIds.includes(v.id) ? price : v.price, is_enabled: !!v.is_enabled || addIds.includes(v.id) }));
     for (const id of addIds) if (!variants.some(v => v.id === id)) variants.push({ id, price, is_enabled: true });
+    // Print areas may only list sizes the product has.
+    const known = new Set(variants.map(v => v.id));
     // Same print on the new sizes: add them to the print area that holds the current sizes.
+    // Only print areas that actually carry a print are sent back (empty ones fail Printify's checks).
     const areas = (p.print_areas || []).map(a => ({
-        variant_ids: a.variant_ids,
+        variant_ids: [...a.variant_ids],
         placeholders: (a.placeholders || []).map(ph => ({ position: ph.position, images: (ph.images || []).map(im => ({ id: im.id, x: im.x, y: im.y, scale: im.scale, angle: im.angle || 0 })) }))
-    }));
+            .filter(ph => ph.images.length)
+    })).filter(a => a.placeholders.length);
+    if (!areas.length) throw new Error("Could not read this product's print placement from Printify.");
     const main = areas.find(a => a.variant_ids.some(id => haveIds.has(id))) || areas[0];
     const inAnyArea = new Set(areas.flatMap(a => a.variant_ids));
     for (const id of addIds) {
         if (inAnyArea.has(id)) { for (const a of areas) if (a !== main) a.variant_ids = a.variant_ids.filter(x => x !== id); }
         if (!main.variant_ids.includes(id)) main.variant_ids.push(id);
     }
+    for (const a of areas) a.variant_ids = a.variant_ids.filter(id => known.has(id));
     const updated = await pf(`/v1/shops/${s.id}/products/${p.id}.json`, token, "PUT", { variants, print_areas: areas });
     const added = add.map(([, o]) => `${o.color} / ${o.size}`);
     let out = { ...summary(updated, s), added };
