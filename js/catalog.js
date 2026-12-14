@@ -123,12 +123,26 @@ const Catalog = {
                 <div style="border-top:1px solid #2b3a52;padding-top:4px">
                     <b>${this.esc(s.name)}</b> <span style="opacity:.75">${this.esc(s.location)}</span><br>
                     Colors: ${list(s.colors, 20)}<br>Sizes: ${list(s.sizes)}<br>
+                    ${this.gapsHtml(s.sizesByColor)}
                     ${this.costHtml(d.id, s.id)}
                 </div>`).join("") +
                 (d.moreShops ? `<div style="opacity:.75">+${d.moreShops} more print shops</div>` : "") +
                 `<div style="opacity:.75">"Exact cost" makes a hidden draft in your Printify account to read the price. It is free and never published.</div>`;
         }
         return `<div style="font-size:12px;display:flex;flex-direction:column;gap:4px">${body}</div>`;
+    },
+
+    // Sizes by color: say plainly which color/size pairs cannot be ordered at this print shop.
+    gapsHtml(byColor) {
+        if (!byColor) return "";
+        const gaps = Object.entries(byColor).filter(([, c]) => c.outOfStock.length || c.notOffered.length);
+        if (!gaps.length) return `<span style="color:#59c98a">Every size in every color.</span><br>`;
+        return `<span style="color:#f0c36a">Not orderable now:</span> ` + gaps.map(([color, c]) => {
+            const parts = [];
+            if (c.outOfStock.length) parts.push(`${c.outOfStock.join(", ")} out of stock`);
+            if (c.notOffered.length) parts.push(`${c.notOffered.join(", ")} not made`);
+            return `<b>${this.esc(color)}</b> ${this.esc(parts.join("; "))}`;
+        }).join(" · ") + "<br>";
     },
 
     async search(query, source) {

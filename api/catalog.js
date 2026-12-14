@@ -141,8 +141,28 @@ async function printifyList(token) {
     });
 }
 
+// For each color: which sizes can be ordered now, which are out of stock, and which this shop never makes.
+const SIZE_ORDER = ["XXS", "XS", "S", "M", "L", "XL", "2XL", "3XL", "4XL", "5XL"];
+function sizesForColors(variants) {
+    const rank = s => { const i = SIZE_ORDER.indexOf(String(s).toUpperCase()); return i < 0 ? 99 : i; };
+    const allSizes = [...new Set(variants.map(x => x.options && x.options.size).filter(Boolean))].sort((a, b) => rank(a) - rank(b));
+    const out = {};
+    for (const x of variants) {
+        const o = x.options || {};
+        if (!o.color) continue;
+        const c = out[o.color] || (out[o.color] = { available: [], outOfStock: [], notOffered: [] });
+        if (o.size) (x.is_available === false ? c.outOfStock : c.available).push(o.size);
+    }
+    for (const c of Object.values(out)) {
+        c.available.sort((a, b) => rank(a) - rank(b));
+        c.outOfStock.sort((a, b) => rank(a) - rank(b));
+        c.notOffered = allSizes.filter(z => !c.available.includes(z) && !c.outOfStock.includes(z));
+    }
+    return out;
+}
+
 async function printifyDetails(token, id) {
-    return cached(`printify:${id}`, DAY, async () => {
+    return cached(`printify:${id}`, 60 * 60 * 1000, async () => { // stock changes, so refresh hourly
         const base = `https://api.printify.com/v1/catalog/blueprints/${encodeURIComponent(id)}`;
         const [bp, providers] = await Promise.all([
             getJson(`${base}.json`, token),
@@ -151,13 +171,16 @@ async function printifyDetails(token, id) {
         const provList = Array.isArray(providers) ? providers : (providers.data || []);
         // Colors and sizes for up to 6 print shops (each shop stocks its own).
         const shops = await Promise.all(provList.slice(0, 6).map(async p => {
-            let colors = [], sizes = [], variantCount = 0;
+            let colors = [], sizes = [], variantCount = 0, sizesByColor = null;
             try {
-                const v = await getJson(`${base}/print_providers/${p.id}/variants.json`, token);
-                const variants = v.variants || [];
+                // Ask for out-of-stock sizes too, so we can tell "out of stock" from "never offered".
+                const v = await getJson(`${base}/print_providers/${p.id}/variants.json?show-out-of-stock=1`, token);
+                const every = v.variants || [];
+                const variants = every.filter(x => x.is_available !== false);
                 variantCount = variants.length;
                 colors = [...new Set(variants.map(x => x.options && x.options.color).filter(Boolean))];
                 sizes = [...new Set(variants.map(x => x.options && x.options.size).filter(Boolean))];
+                sizesByColor = sizesForColors(every);
             } catch (e) { /* skip this shop's variants */ }
             let loc = p.location || {};
             if (!loc.country) {
@@ -171,7 +194,7 @@ async function printifyDetails(token, id) {
                 name: p.title,
                 location: [loc.city, loc.region, loc.country].filter(Boolean).join(", "),
                 country: loc.country || "",
-                colors, sizes, variantCount
+                colors, sizes, variantCount, sizesByColor
             };
         }));
         return {
