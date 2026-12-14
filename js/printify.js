@@ -74,6 +74,7 @@ const PrintifyPanel = {
             <div style="display:flex;gap:8px;flex-wrap:wrap">${mock}</div>
             <div style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
                 <button class="pfRefresh" data-id="${id}">Refresh</button>
+                <button class="pfAddSizes" data-id="${id}">Add in-stock sizes it is missing</button>
                 ${shopifyLine}
             </div>
             ${err}`);
@@ -142,6 +143,18 @@ const PrintifyPanel = {
         });
     },
 
+    addSizes(id) {
+        const item = Queue.items.find(x => String(x.id) === String(id));
+        if (!item) return;
+        if (!window.confirm("Add every in-stock size this product is missing (same color, same print, same price)? If it is in Shopify, it is re-sent and kept as a hidden DRAFT.")) return;
+        return this.step(id, "Adding sizes… (up to about a minute)", async (item) => {
+            const r = await this.call({ action: "printify_add_sizes", productId: item.printify.productId, confirm: true });
+            item.printify = r;
+            if (!r.added || !r.added.length) item.printifyError = r.note || "No new sizes to add.";
+            this.markListed(item);
+        });
+    },
+
     markListed(item) {
         const p = item.printify || {};
         if (p.external && p.external.id) {
@@ -155,5 +168,6 @@ const PrintifyPanel = {
         document.querySelectorAll(".pfCreate").forEach(b => b.addEventListener("click", () => this.create(b.dataset.id)));
         document.querySelectorAll(".pfRefresh").forEach(b => b.addEventListener("click", () => this.refresh(b.dataset.id)));
         document.querySelectorAll(".pfPublish").forEach(b => b.addEventListener("click", () => this.publish(b.dataset.id)));
+        document.querySelectorAll(".pfAddSizes").forEach(b => b.addEventListener("click", () => this.addSizes(b.dataset.id)));
     }
 };

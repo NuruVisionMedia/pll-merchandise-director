@@ -179,3 +179,67 @@ export async function publish(body, token) {
     if (!out.external) out.note = "Sent to Printify for publishing. The Shopify listing is not there yet; check status in a minute and it will be set to a hidden draft then.";
     return out;
 }
+
+/* ---------- add sizes to a product that already exists (and is in Shopify) ----------
+   Turns on in-stock sizes the product does not have yet (same color(s), same print),
+   at the given price or the product's current price. If the product is already in
+   Shopify, re-sends it through Printify and keeps the Shopify listing a hidden DRAFT. */
+export async function addSizes(body, token) {
+    if (!body.productId) throw new Error("Which Printify product?");
+    if (body.confirm !== true) throw new Error("Changing a product that is in Shopify needs Lonnie's OK (confirm: true).");
+    const s = await shop(token);
+    const p = await pf(`/v1/shops/${s.id}/products/${body.productId}.json`, token);
+    if (p.is_locked) throw new Error("Printify is still publishing this product. Try again in a minute.");
+    const enabled = (p.variants || []).filter(v => v.is_enabled);
+    if (!enabled.length) throw new Error("This product has no sizes turned on.");
+    const cat = await pf(`/v1/catalog/blueprints/${p.blueprint_id}/print_providers/${p.print_provider_id}/variants.json`, token);
+    const inStock = new Map((cat.variants || []).map(v => [v.id, v.options || {}]));
+    const optOf = id => inStock.get(id) || {};
+    const colors = new Set(enabled.map(v => String(optOf(v.id).color || "").toLowerCase()).filter(Boolean));
+    const haveIds = new Set(enabled.map(v => v.id));
+    const wanted = Array.isArray(body.sizes) && body.sizes.length ? new Set(body.sizes.map(x => String(x).toUpperCase())) : null;
+    const add = [...inStock.entries()].filter(([id, o]) =>
+        !haveIds.has(id) && colors.has(String(o.color || "").toLowerCase()) && (!wanted || wanted.has(String(o.size || "").toUpperCase())));
+    if (!add.length) return { ...summary(p, s), added: [], note: "No new in-stock sizes to add for this color." };
+    const price = Number(body.price) > 0 ? Math.round(Number(body.price) * 100) : Math.min(...enabled.map(v => v.price));
+    const addIds = add.map(([id]) => id);
+
+    // Keep every existing variant as it is, turn the new ones on.
+    const variants = (p.variants || []).map(v => ({ id: v.id, price: addIds.includes(v.id) ? price : v.price, is_enabled: v.is_enabled || addIds.includes(v.id) }));
+    for (const id of addIds) if (!variants.some(v => v.id === id)) variants.push({ id, price, is_enabled: true });
+    // Same print on the new sizes: add them to the print area that holds the current sizes.
+    const areas = (p.print_areas || []).map(a => ({
+        variant_ids: a.variant_ids,
+        placeholders: (a.placeholders || []).map(ph => ({ position: ph.position, images: (ph.images || []).map(im => ({ id: im.id, x: im.x, y: im.y, scale: im.scale, angle: im.angle || 0 })) }))
+    }));
+    const main = areas.find(a => a.variant_ids.some(id => haveIds.has(id))) || areas[0];
+    const inAnyArea = new Set(areas.flatMap(a => a.variant_ids));
+    for (const id of addIds) {
+        if (inAnyArea.has(id)) { for (const a of areas) if (a !== main) a.variant_ids = a.variant_ids.filter(x => x !== id); }
+        if (!main.variant_ids.includes(id)) main.variant_ids.push(id);
+    }
+    const updated = await pf(`/v1/shops/${s.id}/products/${p.id}.json`, token, "PUT", { variants, print_areas: areas });
+    const added = add.map(([, o]) => `${o.color} / ${o.size}`);
+    let out = { ...summary(updated, s), added };
+
+    if (p.external && p.external.id) {
+        await pf(`/v1/shops/${s.id}/products/${p.id}/publish.json`, token, "POST", {
+            title: true, description: true, images: true, variants: true, tags: true, keyFeatures: true, shipping_template: true
+        });
+        // Wait for Shopify to show the new sizes, then make sure the listing is still a hidden draft.
+        const want = out.enabledVariants;
+        let seen = 0;
+        for (let i = 0; i < 10; i++) {
+            await new Promise(r => setTimeout(r, 4000));
+            try {
+                const { data } = await shopifyGql(`query($id: ID!) { product(id: $id) { variantsCount { count } } }`, { id: `gid://shopify/Product/${p.external.id}` });
+                seen = (data && data.product && data.product.variantsCount && data.product.variantsCount.count) || 0;
+            } catch (e) { /* keep waiting */ }
+            if (seen >= want) break;
+        }
+        out.shopify = await keepDraft(p.external.id, true);
+        out.shopify.variantsInShopify = seen;
+        if (seen < want) out.note = "Printify is still updating Shopify. Check status in a minute; the listing stays a draft.";
+    }
+    return out;
+}
